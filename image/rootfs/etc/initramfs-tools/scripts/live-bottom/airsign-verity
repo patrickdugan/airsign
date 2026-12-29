@@ -34,15 +34,28 @@ AIRSIGN: powering off in 30 seconds."
 }
 
 expected=""
+expected_count=0
+set -f
 for p in $(cat /proc/cmdline); do
   case "$p" in
-    dm-verity-root-hash=filesystem.squashfs:*) expected="${p#dm-verity-root-hash=filesystem.squashfs:}" ;;
+    dm-verity-root-hash=filesystem.squashfs:*)
+      expected="${p#dm-verity-root-hash=filesystem.squashfs:}"
+      expected_count=$((expected_count + 1))
+      ;;
   esac
 done
-[ -n "$expected" ] || fail "no root hash on the kernel command line"
+set +f
+[ "$expected_count" -eq 1 ] || fail "missing or duplicate root hash on the kernel command line"
+case "$expected" in
+  ''|*[!0-9a-f]*) fail "malformed root hash on the kernel command line" ;;
+esac
+[ "${#expected}" -eq 64 ] || fail "verity root hash is not 32 bytes"
 
-src=$(awk '$3 == "squashfs" && $2 ~ /\/filesystem\.squashfs$/ { print $1; exit }' /proc/mounts)
-[ -n "$src" ] || fail "the system image is not mounted"
+srcs=$(awk '$3 == "squashfs" && $2 ~ /\/filesystem\.squashfs$/ { print $1 }' /proc/mounts)
+[ -n "$srcs" ] || fail "the system image is not mounted"
+src_lines=$(printf '%s\n' "$srcs" | wc -l | tr -d '[:space:]')
+[ "$src_lines" -eq 1 ] || fail "multiple squashfs mounts detected"
+src=$srcs
 
 case "$src" in
   /dev/mapper/*) name="${src#/dev/mapper/}" ;;
@@ -52,8 +65,22 @@ esac
 [ -n "$name" ] || fail "cannot identify the device-mapper device for $src"
 
 # verity table: start len verity version data hash dblk hblk nblocks hstart alg ROOT salt ...
-set -- $(dmsetup table "$name" 2>/dev/null)
+table=$(dmsetup table "$name" 2>/dev/null) || fail "cannot read device-mapper table for $name"
+[ -n "$table" ] || fail "empty device-mapper table for $name"
+table_lines=$(printf '%s\n' "$table" | wc -l | tr -d '[:space:]')
+[ "$table_lines" -eq 1 ] || fail "multi-segment device-mapper table rejected"
+case " $table " in
+  *" ignore_corruption "*|*" ignore_zero_blocks "*)
+    fail "dm-verity table enables fail-open corruption handling"
+    ;;
+esac
+set -f
+set -- $table
+set +f
+[ "$#" -ge 12 ] || fail "incomplete device-mapper table"
+[ "$1" = "0" ] || fail "verity table does not start at sector 0"
 [ "$3" = "verity" ] || fail "$src is not a dm-verity device"
+[ "${11}" = "sha256" ] || fail "unexpected verity hash algorithm ${11}"
 [ "${12}" = "$expected" ] || fail "root hash ${12} does not match the signed command line"
 
 dd if="$src" of=/dev/null bs=1048576 2>/dev/null || fail "image blocks do not match the hash tree"

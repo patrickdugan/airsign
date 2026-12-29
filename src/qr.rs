@@ -4,6 +4,7 @@
 
 use qrcode::render::unicode::Dense1x2;
 use qrcode::{Color, EcLevel, QrCode, Version};
+use zeroize::Zeroizing;
 
 use crate::codec::CodecError;
 
@@ -19,11 +20,13 @@ pub fn render_terminal(data: &str) -> Result<String, CodecError> {
     Ok(code.render::<Dense1x2>().dark_color(Dense1x2::Light).light_color(Dense1x2::Dark).quiet_zone(true).build())
 }
 
-pub fn render_seedqr_terminal(digits: &str) -> Result<String, CodecError> {
+pub fn render_seedqr_terminal(digits: &str) -> Result<Zeroizing<String>, CodecError> {
     let version = if digits.len() <= 48 { Version::Normal(2) } else { Version::Normal(3) };
     let code = QrCode::with_version(digits.as_bytes(), version, EcLevel::L)
         .map_err(|e| CodecError(format!("SeedQR encode: {e:?}")))?;
-    Ok(code.render::<Dense1x2>().dark_color(Dense1x2::Light).light_color(Dense1x2::Dark).quiet_zone(true).build())
+    Ok(Zeroizing::new(
+        code.render::<Dense1x2>().dark_color(Dense1x2::Light).light_color(Dense1x2::Dark).quiet_zone(true).build(),
+    ))
 }
 
 pub fn version_of(data: &str) -> Option<usize> {

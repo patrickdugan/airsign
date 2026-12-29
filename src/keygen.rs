@@ -3,6 +3,8 @@
 //! written as digits) so the result can be checked on any other computer with
 //! `printf %s 3615... | sha256sum`.
 
+use std::fmt::Write as _;
+
 use bitcoin::hashes::{sha256, Hash, HashEngine};
 use zeroize::Zeroizing;
 
@@ -50,8 +52,8 @@ pub fn mixed(os: &[u8; 32], rolls: &str, words: usize) -> Result<Zeroizing<Vec<u
     e.input(b"airsign/keygen/v1");
     e.input(os);
     e.input(rolls.as_bytes());
-    let h = sha256::Hash::from_engine(e);
-    Ok(Zeroizing::new(h.to_byte_array()[..n].to_vec()))
+    let digest = Zeroizing::new(sha256::Hash::from_engine(e).to_byte_array());
+    Ok(Zeroizing::new(digest[..n].to_vec()))
 }
 
 pub fn dice_only(rolls: &str, words: usize) -> Result<Zeroizing<Vec<u8>>, CodecError> {
@@ -59,8 +61,8 @@ pub fn dice_only(rolls: &str, words: usize) -> Result<Zeroizing<Vec<u8>>, CodecE
     if rolls.len() < min_rolls(words) {
         return err(format!("{} rolls needed for {} words, got {}", min_rolls(words), words, rolls.len()));
     }
-    let h = sha256::Hash::hash(rolls.as_bytes());
-    Ok(Zeroizing::new(h.to_byte_array()[..n].to_vec()))
+    let digest = Zeroizing::new(sha256::Hash::hash(rolls.as_bytes()).to_byte_array());
+    Ok(Zeroizing::new(digest[..n].to_vec()))
 }
 
 pub fn mnemonic(entropy: &[u8]) -> Result<bip39::Mnemonic, CodecError> {
@@ -70,13 +72,13 @@ pub fn mnemonic(entropy: &[u8]) -> Result<bip39::Mnemonic, CodecError> {
 /// Resolve one typed token against the BIP39 list: an exact word, or any
 /// prefix of four or more letters (the list is unique in its first four).
 pub fn resolve_bip39_word(token: &str) -> Option<&'static str> {
-    let t = token.to_ascii_lowercase();
+    let t = Zeroizing::new(token.to_ascii_lowercase());
     let list = bip39::Language::English.word_list();
-    if let Some(w) = list.iter().find(|w| **w == t) {
+    if let Some(w) = list.iter().find(|w| **w == t.as_str()) {
         return Some(w);
     }
     if t.len() >= 4 {
-        let mut hits = list.iter().filter(|w| w.starts_with(&t));
+        let mut hits = list.iter().filter(|w| w.starts_with(t.as_str()));
         let first = hits.next()?;
         if hits.next().is_none() {
             return Some(first);
@@ -88,10 +90,10 @@ pub fn resolve_bip39_word(token: &str) -> Option<&'static str> {
 /// Standard SeedQR: each word's index as four decimal digits.
 pub fn standard_seedqr(m: &bip39::Mnemonic) -> Zeroizing<String> {
     let list = bip39::Language::English.word_list();
-    let mut s = Zeroizing::new(String::new());
+    let mut s = Zeroizing::new(String::with_capacity(m.word_count() * 4));
     for w in m.words() {
         let i = list.iter().position(|x| *x == w).expect("word from list");
-        s.push_str(&format!("{i:04}"));
+        let _ = write!(&mut *s, "{i:04}");
     }
     s
 }

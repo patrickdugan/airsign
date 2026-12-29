@@ -33,8 +33,12 @@ DISKS=()
 for sys in /sys/block/*; do
   name=${sys##*/}
   case "$name" in loop*|sr*|zram*|ram*|dm-*|md*) continue ;; esac
-  case "$(readlink -f "$sys/device")" in */usb*) continue ;; esac
-  size=$(( $(cat "$sys/size") * 512 ))
+  devpath=$(readlink -f "$sys/device" 2>/dev/null || true)
+  [ -n "$devpath" ] || continue
+  case "$devpath" in */usb*) continue ;; esac
+  sectors=$(cat "$sys/size" 2>/dev/null || echo 0)
+  case "$sectors" in ''|*[!0-9]*) continue ;; esac
+  size=$(( sectors * 512 ))
   [ "$size" -gt 0 ] || continue
   model=$(tr -cd '[:alnum:] ._-' < "$sys/device/model" 2>/dev/null || true)
   serial=$(tr -cd '[:alnum:] ._-' < "$sys/device/serial" 2>/dev/null || true)

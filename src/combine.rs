@@ -3,7 +3,7 @@
 //! sighash. A mistyped word fails here and is traced back to its line.
 
 use bitcoin::hashes::Hash;
-use bitcoin::psbt::Psbt;
+use bitcoin::psbt::{Psbt, PsbtSighashType};
 use bitcoin::secp256k1::{schnorr, Message, Secp256k1};
 use bitcoin::sighash::{Prevouts, SighashCache, TapSighashType};
 use bitcoin::{Transaction, TxOut, Witness};
@@ -36,6 +36,16 @@ pub fn combine(psbt: &mut Psbt, sigs: &[schnorr::Signature]) -> Result<Transacti
     if sigs.len() != n {
         return err(format!("got {} signatures for a transaction with {n} inputs", sigs.len()));
     }
+    if psbt.inputs.len() != n {
+        return err("PSBT input metadata count does not match transaction inputs");
+    }
+    for (k, pin) in psbt.inputs.iter().enumerate() {
+        if let Some(sh) = pin.sighash_type {
+            if sh != PsbtSighashType::from(TapSighashType::Default) {
+                return err(format!("input {k}: unsupported PSBT sighash type; airsign v1 only signs SIGHASH_DEFAULT"));
+            }
+        }
+    }
     let prevouts = spent_outputs(psbt)?;
     let secp = Secp256k1::verification_only();
     let tx = psbt.unsigned_tx.clone();
@@ -58,6 +68,7 @@ pub fn combine(psbt: &mut Psbt, sigs: &[schnorr::Signature]) -> Result<Transacti
         }
     }
     for (pin, sig) in psbt.inputs.iter_mut().zip(sigs) {
+        pin.final_script_sig = None;
         pin.final_script_witness = Some(Witness::from_slice(&[sig.as_ref()]));
         pin.tap_key_sig = None;
         pin.tap_script_sigs.clear();

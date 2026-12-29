@@ -90,15 +90,33 @@ impl Args {
     }
 }
 
+const MAX_TEXT_BYTES: usize = 256 * 1024;
+
 /// "@path" reads a file, "-" reads stdin, anything else is the value itself.
 fn load(v: &str) -> Res<String> {
     if v == "-" {
-        let mut s = String::new();
-        std::io::stdin().read_to_string(&mut s).map_err(|e| CodecError(e.to_string()))?;
-        return Ok(s);
+        let mut data = Vec::new();
+        std::io::stdin()
+            .take((MAX_TEXT_BYTES + 1) as u64)
+            .read_to_end(&mut data)
+            .map_err(|e| CodecError(e.to_string()))?;
+        if data.len() > MAX_TEXT_BYTES {
+            return fail(format!("input exceeds {} bytes", MAX_TEXT_BYTES));
+        }
+        return String::from_utf8(data).map_err(|_| CodecError("input must be valid UTF-8".into()));
     }
     if let Some(p) = v.strip_prefix('@') {
+        if p.is_empty() {
+            return fail("missing filename after @");
+        }
+        let meta = std::fs::metadata(p).map_err(|e| CodecError(format!("{p}: {e}")))?;
+        if meta.len() > MAX_TEXT_BYTES as u64 {
+            return fail(format!("{p}: exceeds {} bytes", MAX_TEXT_BYTES));
+        }
         return std::fs::read_to_string(p).map_err(|e| CodecError(format!("{p}: {e}")));
+    }
+    if v.len() > MAX_TEXT_BYTES {
+        return fail(format!("input exceeds {} bytes", MAX_TEXT_BYTES));
     }
     Ok(v.to_string())
 }
@@ -149,9 +167,14 @@ fn load_wallet(a: &Args) -> Res<Wallet> {
     let m = bip39::Mnemonic::parse_in(bip39::Language::English, words.trim())
         .map_err(|e| CodecError(format!("mnemonic: {e}")))?;
     let pass = match a.get("passphrase-file") {
-        Some(p) => Zeroizing::new(
-            std::fs::read_to_string(p).map_err(|e| CodecError(format!("{p}: {e}")))?.trim_end_matches(['\r', '\n']).to_string(),
-        ),
+        Some(p) => {
+            let mut buf = Zeroizing::new(
+                std::fs::read_to_string(p).map_err(|e| CodecError(format!("{p}: {e}")))?,
+            );
+            let end = buf.trim_end_matches(['\r', '\n']).len();
+            buf.truncate(end);
+            buf
+        }
         None => Zeroizing::new(String::new()),
     };
     Ok(Wallet::from_mnemonic(&m, &pass))
@@ -234,10 +257,11 @@ fn run(raw: Vec<String>) -> Res<()> {
                 eprintln!("  WARNING: {x}");
             }
             if !a.has("yes") {
-                eprint!("Type 'sign' to sign: ");
+                let need = if rv.warnings.is_empty() { "sign" } else { "sign anyway" };
+                eprint!("Type '{need}' to sign: ");
                 let mut s = String::new();
                 std::io::stdin().read_line(&mut s).map_err(|e| CodecError(e.to_string()))?;
-                if s.trim() != "sign" {
+                if s.trim() != need {
                     return fail("not signed");
                 }
             }
@@ -373,5 +397,7 @@ mod psbt_import_tests {
         assert!(decode_psbt_bytes(b"psbt\xff").is_err());
         assert!(decode_psbt_bytes(&vec![0u8; MAX_PSBT_BYTES + 1]).is_err());
         assert!(decode_psbt_bytes(b"not a PSBT").is_err());
+        assert!(load("@").is_err());
+        assert!(load(&"a".repeat(MAX_TEXT_BYTES + 1)).is_err());
     }
 }

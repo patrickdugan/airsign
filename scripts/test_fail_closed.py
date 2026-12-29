@@ -72,7 +72,9 @@ esac
         self.mock("dmsetup", """#!/bin/sh
 [ "$1" = table ] || exit 1
 [ "${TEST_DM_FAIL:-0}" = 0 ] || exit 1
-if [ "${TEST_DM_BAD_TABLE:-0}" = 1 ]; then
+if [ -n "${TEST_DM_CUSTOM:-}" ]; then
+  printf '%s\\n' "$TEST_DM_CUSTOM"
+elif [ "${TEST_DM_BAD_TABLE:-0}" = 1 ]; then
   printf '0 100 linear 1 dev 0 0 0 0 0 sha256 %s abcd\\n' "$TEST_DM_ROOT"
 else
   printf '0 100 verity 1 /dev/loop0 /dev/loop1 4096 4096 10 0 sha256 %s abcd\\n' "$TEST_DM_ROOT"
@@ -263,6 +265,62 @@ fi
         p = self.run_script("verify-boot.sh")
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("root image mounted directly", p.stderr)
+
+    def test_verified_boot_rejects_multi_segment_dm_table(self):
+        self.valid_verity_boot()
+        self.env["TEST_DM_CUSTOM"] = (
+            f"0 100 verity 1 /dev/loop0 /dev/loop1 4096 4096 10 0 sha256 {self.root_hash} abcd\n"
+            "100 100 linear /dev/loop2 0"
+        )
+        p = self.run_script("verify-boot.sh")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("multi-segment", p.stderr)
+
+    def test_verified_boot_rejects_ignore_corruption_option(self):
+        self.valid_verity_boot()
+        self.env["TEST_DM_CUSTOM"] = (
+            f"0 100 verity 1 /dev/loop0 /dev/loop1 4096 4096 10 0 sha256 {self.root_hash} abcd 1 ignore_corruption"
+        )
+        p = self.run_script("verify-boot.sh")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("fail-open corruption", p.stderr)
+
+    def test_verified_boot_rejects_ignore_zero_blocks_option(self):
+        self.valid_verity_boot()
+        self.env["TEST_DM_CUSTOM"] = (
+            f"0 100 verity 1 /dev/loop0 /dev/loop1 4096 4096 10 0 sha256 {self.root_hash} abcd 1 ignore_zero_blocks"
+        )
+        p = self.run_script("verify-boot.sh")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("fail-open corruption", p.stderr)
+
+    def test_verified_boot_rejects_unexpected_hash_algorithm(self):
+        self.valid_verity_boot()
+        self.env["TEST_DM_CUSTOM"] = (
+            f"0 100 verity 1 /dev/loop0 /dev/loop1 4096 4096 10 0 md5 {self.root_hash} abcd"
+        )
+        p = self.run_script("verify-boot.sh")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("unexpected hash algorithm", p.stderr)
+
+    def test_verified_boot_rejects_multiple_squashfs_mounts(self):
+        self.valid_verity_boot()
+        self.mounts.write_text(
+            "/dev/mapper/airsign /run/live/medium/live/filesystem.squashfs squashfs ro 0 0\n"
+            "/dev/loop9 /run/live/rootfs/filesystem.squashfs squashfs ro 0 0\n"
+        )
+        p = self.run_script("verify-boot.sh")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("multiple squashfs mounts", p.stderr)
+
+    def test_verified_boot_rejects_duplicate_cmdline_root_hash(self):
+        self.cmdline.write_text(
+            f"boot=live toram dm-verity-root-hash=filesystem.squashfs:{self.root_hash} "
+            f"dm-verity-root-hash=filesystem.squashfs:{self.root_hash}\n"
+        )
+        p = self.run_script("verify-boot.sh")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("missing or malformed verity root hash", p.stderr)
 
     def test_signer_unit_requires_guards(self):
         d = ROOT / "image/rootfs/etc/systemd/system"
