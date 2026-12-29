@@ -128,7 +128,6 @@ pub fn load_wallet(s: &Session) -> Option<Wallet> {
             if line.eq_ignore_ascii_case("scan") {
                 match harden::scan_qr_with_zbarcam(&s.camera) {
                     Ok(text) => {
-                        let text = Zeroizing::new(text);
                         match keygen::parse_standard_seedqr(&text) {
                             Ok(m) => {
                                 scanned = Some(m);
@@ -142,15 +141,19 @@ pub fn load_wallet(s: &Session) -> Option<Wallet> {
                 continue;
             }
             let mut resolved = Vec::new();
-            let mut bad = Vec::new();
-            for t in line.split_whitespace() {
+            let mut bad_positions = Vec::new();
+            for (idx, t) in line.split_whitespace().enumerate() {
                 match keygen::resolve_bip39_word(t) {
                     Some(w) => resolved.push(w),
-                    None => bad.push(t.to_string()),
+                    None => bad_positions.push((n_words + idx + 1).to_string()),
                 }
             }
-            if !bad.is_empty() {
-                println!("  Not BIP39 words (line ignored, retype it): {}", bad.join(" "));
+            if !bad_positions.is_empty() {
+                // Never echo mistyped secret words back onto the console.
+                println!(
+                    "  Not BIP39 words at position(s) {} (line ignored, retype it)",
+                    bad_positions.join(", ")
+                );
                 continue;
             }
             if n_words + resolved.len() > count {
@@ -179,7 +182,11 @@ pub fn load_wallet(s: &Session) -> Option<Wallet> {
     print!("BIP39 passphrase (Enter for none; not shown): ");
     let _ = io::stdout().flush();
     let mut pass = match harden::read_line_noecho() {
-        Ok(s) => s,
+        Ok(s) if !s.is_empty() => s,
+        Ok(_) => {
+            println!();
+            std::process::exit(0);
+        }
         Err(e) => {
             println!("Unable to read passphrase: {e}");
             return None;
@@ -218,7 +225,7 @@ pub fn read_frame(s: &Session, what: &str) -> Option<Vec<u8>> {
                 }
             }
         } else {
-            line
+            Zeroizing::new(line)
         };
         let compact: String = text.split_whitespace().collect();
         if compact.get(..3).is_some_and(|prefix| prefix.eq_ignore_ascii_case(frame::QR_PREFIX)) {
@@ -363,7 +370,13 @@ fn keygen_flow(_s: &Session) -> Result<(), CodecError> {
     println!("  Enter      use the system RNG only");
     println!("  r          also mix in dice rolls (safe even if the dice are biased)");
     println!("  d          dice ONLY, verifiable elsewhere with sha256 (needs {}+ rolls)", keygen::min_rolls(count));
-    let mode = prompt("> ").to_ascii_lowercase();
+    let mode = loop {
+        let m = prompt("> ").to_ascii_lowercase();
+        if m.is_empty() || m == "r" || m == "d" {
+            break m;
+        }
+        println!("  Press Enter for system RNG, 'r' to mix dice, or 'd' for dice only.");
+    };
     let entropy = if mode == "r" || mode == "d" {
         let mut rolls = Zeroizing::new(String::new());
         let want = if mode == "d" { keygen::min_rolls(count) } else { 1 };
@@ -409,7 +422,9 @@ fn keygen_flow(_s: &Session) -> Result<(), CodecError> {
     if prompt("\n[s] also show a Standard SeedQR to copy by hand, [Enter] continue: ").eq_ignore_ascii_case("s") {
         let digits = keygen::standard_seedqr(&m);
         clear();
-        print!("{}", qr::render_seedqr_terminal(&digits)?);
+        let rendered = qr::render_seedqr_terminal(&digits)?;
+        print!("{}", &*rendered);
+        drop(rendered);
         pause("[Enter] ");
     }
     clear();
@@ -473,7 +488,10 @@ fn boot_status() -> String {
         None => "Secure Boot state unknown",
     };
     match root {
-        Some(r) => format!("{sb_text}  |  system image root {}", &r[..r.len().min(16)]),
+        Some(r) => {
+            let prefix: String = r.chars().take(16).collect();
+            format!("{sb_text}  |  system image root {prefix}")
+        }
         None => format!("{sb_text}  |  system image NOT verified"),
     }
 }

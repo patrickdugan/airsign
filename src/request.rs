@@ -19,8 +19,9 @@ use std::collections::HashSet;
 use bitcoin::bip32::{ChildNumber, DerivationPath, Fingerprint};
 use bitcoin::hashes::Hash;
 use bitcoin::key::XOnlyPublicKey;
-use bitcoin::psbt::Psbt;
+use bitcoin::psbt::{Psbt, PsbtSighashType};
 use bitcoin::secp256k1::{Secp256k1, Verification};
+use bitcoin::sighash::TapSighashType;
 use bitcoin::{Network, OutPoint, ScriptBuf, Sequence, TxIn, TxOut, Txid};
 
 use crate::codec::{err, put_uleb, CodecError, Reader};
@@ -113,10 +114,11 @@ fn script_from_template(kind: u8, r: &mut Reader) -> Result<ScriptBuf, CodecErro
         4 => [&[0x76, 0xa9, 0x14][..], r.bytes(20)?, &[0x88, 0xac][..]].concat(),
         5 => [&[0xa9, 0x14][..], r.bytes(20)?, &[0x87][..]].concat(),
         6 => {
-            let n = r.uleb()? as usize;
-            if n > MAX_RAW_SCRIPT {
+            let n = r.uleb()?;
+            if n > MAX_RAW_SCRIPT as u64 {
                 return err("output script too long");
             }
+            let n = usize::try_from(n).map_err(|_| CodecError("output script too long".into()))?;
             r.bytes(n)?.to_vec()
         }
         k => return err(format!("unknown output kind {k}")),
@@ -218,12 +220,14 @@ impl SignRequest {
             2 => 0xffff_fffe,
             _ => r.uleb_u32("sequence")?,
         };
-        let n_in = r.uleb()? as usize;
-        if n_in == 0 || n_in > MAX_INPUTS {
+        let n_in = r.uleb()?;
+        if n_in == 0 || n_in > MAX_INPUTS as u64 {
             return err(format!("request must have 1 to {MAX_INPUTS} inputs"));
         }
+        let n_in = usize::try_from(n_in).map_err(|_| CodecError(format!("request must have 1 to {MAX_INPUTS} inputs")))?;
         let mut inputs = Vec::with_capacity(n_in);
         let mut seen = HashSet::new();
+        let mut total_in = 0u64;
         for _ in 0..n_in {
             let txid = Txid::from_byte_array(r.array::<32>()?);
             let vout = r.uleb_u32("output index")?;
@@ -231,6 +235,10 @@ impl SignRequest {
             if amount > MAX_MONEY {
                 return err("input amount exceeds 21 million BTC");
             }
+            total_in = total_in
+                .checked_add(amount)
+                .filter(|&sum| sum <= MAX_MONEY)
+                .ok_or_else(|| CodecError("total input amount exceeds 21 million BTC".into()))?;
             let path = KeyPath::from_code(r.uleb()?)?;
             let outpoint = OutPoint { txid, vout };
             if !seen.insert(outpoint) {
@@ -238,11 +246,13 @@ impl SignRequest {
             }
             inputs.push(ReqInput { outpoint, amount, path });
         }
-        let n_out = r.uleb()? as usize;
-        if n_out == 0 || n_out > MAX_OUTPUTS {
+        let n_out = r.uleb()?;
+        if n_out == 0 || n_out > MAX_OUTPUTS as u64 {
             return err(format!("request must have 1 to {MAX_OUTPUTS} outputs"));
         }
+        let n_out = usize::try_from(n_out).map_err(|_| CodecError(format!("request must have 1 to {MAX_OUTPUTS} outputs")))?;
         let mut outputs = Vec::with_capacity(n_out);
+        let mut total_out = 0u64;
         for _ in 0..n_out {
             let kind = r.u8()?;
             let dest = if kind == 0 {
@@ -254,6 +264,10 @@ impl SignRequest {
             if amount > MAX_MONEY {
                 return err("output amount exceeds 21 million BTC");
             }
+            total_out = total_out
+                .checked_add(amount)
+                .filter(|&sum| sum <= MAX_MONEY)
+                .ok_or_else(|| CodecError("total output amount exceeds 21 million BTC".into()))?;
             outputs.push(ReqOutput { dest, amount });
         }
         r.finish()?;
@@ -269,12 +283,24 @@ impl SignRequest {
         })
     }
 
+    pub fn checked_total_in(&self) -> Result<u64, CodecError> {
+        self.inputs.iter().try_fold(0u64, |acc, i| {
+            acc.checked_add(i.amount).ok_or_else(|| CodecError("total input amount overflows".into()))
+        })
+    }
+
+    pub fn checked_total_out(&self) -> Result<u64, CodecError> {
+        self.outputs.iter().try_fold(0u64, |acc, o| {
+            acc.checked_add(o.amount).ok_or_else(|| CodecError("total output amount overflows".into()))
+        })
+    }
+
     pub fn total_in(&self) -> u64 {
-        self.inputs.iter().map(|i| i.amount).sum()
+        self.inputs.iter().fold(0u64, |acc, i| acc.saturating_add(i.amount))
     }
 
     pub fn total_out(&self) -> u64 {
-        self.outputs.iter().map(|o| o.amount).sum()
+        self.outputs.iter().fold(0u64, |acc, o| acc.saturating_add(o.amount))
     }
 
     /// Build a request from a PSBT made by a watch-only wallet (Bitcoin Core,
@@ -305,11 +331,32 @@ impl SignRequest {
         }
         let mut account: Option<(Fingerprint, u32)> = None;
         let mut inputs = Vec::new();
+        let mut seen = HashSet::new();
+        let mut total_in = 0u64;
         for (n, (txin, pin)) in tx.input.iter().zip(&psbt.inputs).enumerate() {
+            if !seen.insert(txin.previous_output) {
+                return err(format!("input {n}: the same coin is spent twice"));
+            }
+            if let Some(sh) = pin.sighash_type {
+                if sh != PsbtSighashType::from(TapSighashType::Default) {
+                    return err(format!("input {n}: unsupported PSBT sighash type; airsign v1 only signs SIGHASH_DEFAULT"));
+                }
+            }
+            if pin.tap_merkle_root.is_some() || !pin.tap_scripts.is_empty() {
+                return err(format!("input {n}: script-path taproot metadata is not supported by airsign v1"));
+            }
             let utxo = spent_output_from_psbt(txin, pin, n)?;
             if !utxo.script_pubkey.is_p2tr() {
                 return err(format!("input {n}: not a taproot output; airsign v1 signs BIP86 single-key taproot only"));
             }
+            let amount = utxo.value.to_sat();
+            if amount > MAX_MONEY {
+                return err(format!("input {n}: amount exceeds 21 million BTC"));
+            }
+            total_in = total_in
+                .checked_add(amount)
+                .filter(|&sum| sum <= MAX_MONEY)
+                .ok_or_else(|| CodecError("total input amount exceeds 21 million BTC".into()))?;
             let mut found = None;
             for (xonly, (leaves, (fp, path))) in &pin.tap_key_origins {
                 if !leaves.is_empty() {
@@ -317,6 +364,11 @@ impl SignRequest {
                 }
                 if let Some((acct, kp)) = parse_bip86_path(path, coin) {
                     if ScriptBuf::new_p2tr(secp, *xonly, None) == utxo.script_pubkey {
+                        if let Some(internal) = pin.tap_internal_key {
+                            if internal != *xonly {
+                                return err(format!("input {n}: tap_internal_key disagrees with BIP86 key origin"));
+                            }
+                        }
                         found = Some((*fp, acct, kp));
                     }
                 }
@@ -334,23 +386,42 @@ impl SignRequest {
                 }
                 _ => {}
             }
-            inputs.push(ReqInput { outpoint: txin.previous_output, amount: utxo.value.to_sat(), path: kp });
+            inputs.push(ReqInput { outpoint: txin.previous_output, amount, path: kp });
         }
         let (master_fp, account) = account.expect("at least one input");
         let mut outputs = Vec::new();
-        for (txout, pout) in tx.output.iter().zip(&psbt.outputs) {
+        let mut total_out = 0u64;
+        for (n, (txout, pout)) in tx.output.iter().zip(&psbt.outputs).enumerate() {
+            let amount = txout.value.to_sat();
+            if amount > MAX_MONEY {
+                return err(format!("output {n}: amount exceeds 21 million BTC"));
+            }
+            total_out = total_out
+                .checked_add(amount)
+                .filter(|&sum| sum <= MAX_MONEY)
+                .ok_or_else(|| CodecError("total output amount exceeds 21 million BTC".into()))?;
             let mut dest = Dest::Script(txout.script_pubkey.clone());
-            for (xonly, (leaves, (fp, path))) in &pout.tap_key_origins {
-                if !leaves.is_empty() || *fp != master_fp {
-                    continue;
-                }
-                if let Some((acct, kp)) = parse_bip86_path(path, coin) {
-                    if acct == account && ScriptBuf::new_p2tr(secp, *xonly, None) == txout.script_pubkey {
-                        dest = Dest::Own(kp);
+            if pout.tap_tree.is_none() {
+                for (xonly, (leaves, (fp, path))) in &pout.tap_key_origins {
+                    if !leaves.is_empty() || *fp != master_fp {
+                        continue;
+                    }
+                    if let Some(internal) = pout.tap_internal_key {
+                        if internal != *xonly {
+                            continue;
+                        }
+                    }
+                    if let Some((acct, kp)) = parse_bip86_path(path, coin) {
+                        if acct == account && ScriptBuf::new_p2tr(secp, *xonly, None) == txout.script_pubkey {
+                            dest = Dest::Own(kp);
+                        }
                     }
                 }
             }
-            outputs.push(ReqOutput { dest, amount: txout.value.to_sat() });
+            outputs.push(ReqOutput { dest, amount });
+        }
+        if total_out > total_in {
+            return err("PSBT outputs exceed inputs");
         }
         let request = SignRequest {
             network,
@@ -597,9 +668,43 @@ mod signer_pipeline_regressions {
         let e = SignRequest::from_psbt(wallet.secp(), &too_many_outputs, net).unwrap_err();
         assert!(e.0.contains("output AS1 limit"), "{e}");
 
-        let mut giant_script = original_psbt;
+        let mut giant_script = original_psbt.clone();
         giant_script.unsigned_tx.output[0].script_pubkey = ScriptBuf::from_bytes(vec![0x01; 4080]);
         let e = SignRequest::from_psbt(wallet.secp(), &giant_script, net).unwrap_err();
         assert!(e.0.contains("4096 bytes"), "{e}");
+
+        // Reject duplicate input outpoints in PSBT.
+        let mut dup = original_psbt.clone();
+        dup.unsigned_tx.input.push(dup.unsigned_tx.input[0].clone());
+        dup.inputs.push(dup.inputs[0].clone());
+        assert!(SignRequest::from_psbt(wallet.secp(), &dup, net).is_err());
+
+        // Reject non-Default PSBT sighash types in both request creation and combine.
+        let mut bad_sh = original_psbt.clone();
+        bad_sh.inputs[0].sighash_type = Some(PsbtSighashType::from(TapSighashType::NonePlusAnyoneCanPay));
+        assert!(SignRequest::from_psbt(wallet.secp(), &bad_sh, net).is_err());
+        assert!(crate::combine::combine(&mut bad_sh, &signatures).is_err());
+
+        // Reject script-path taproot metadata on inputs.
+        let mut script_path = original_psbt.clone();
+        script_path.inputs[0].tap_merkle_root = Some(bitcoin::taproot::TapNodeHash::all_zeros());
+        assert!(SignRequest::from_psbt(wallet.secp(), &script_path, net).is_err());
+
+        // combine() must clear any pre-populated final_script_sig on taproot inputs.
+        let mut dirty_sig = original_psbt.clone();
+        dirty_sig.inputs[0].final_script_sig = Some(ScriptBuf::from_bytes(vec![0x51]));
+        let combined_tx = crate::combine::combine(&mut dirty_sig, &signatures).unwrap();
+        assert!(combined_tx.input[0].script_sig.is_empty());
+        assert!(dirty_sig.inputs[0].final_script_sig.is_none());
+
+        // Reject cumulative input/output sums exceeding MAX_MONEY (21M BTC) on decode.
+        let mut over_money = SignRequest::from_psbt(wallet.secp(), &original_psbt, net).unwrap();
+        let mut second_in = over_money.inputs[0].clone();
+        second_in.outpoint.vout = 2;
+        over_money.inputs[0].amount = MAX_MONEY;
+        second_in.amount = 1;
+        over_money.inputs.push(second_in);
+        assert!(SignRequest::decode(&over_money.encode()).is_err());
+        assert!(crate::signer::review(&wallet, &over_money).is_err());
     }
 }

@@ -76,15 +76,24 @@ pub fn read_line_noecho() -> std::io::Result<zeroize::Zeroizing<String>> {
     Ok(secret)
 }
 
+/// Validate a camera device path before passing it to `zbarcam`.
+pub fn validate_camera_device(device: &str) -> Result<&str, String> {
+    if device.is_empty() || device.starts_with('-') || device.contains('\0') {
+        return Err("invalid camera device path".into());
+    }
+    Ok(device)
+}
+
 /// Run the QR scanner with Ctrl-C delivered to it but not to us, so cancelling a
 /// scan returns to the prompt instead of ending the session.
 #[cfg(target_os = "linux")]
-pub fn scan_qr_with_zbarcam(device: &str) -> Result<String, String> {
+pub fn scan_qr_with_zbarcam(device: &str) -> Result<zeroize::Zeroizing<String>, String> {
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
-    use zeroize::Zeroize;
+    use zeroize::{Zeroize, Zeroizing};
+    let device = validate_camera_device(device)?;
     let mut cmd = Command::new("zbarcam");
-    cmd.args(["--raw", "--nodisplay", "--oneshot", "-Sdisable", "-Sqrcode.enable", device])
+    cmd.args(["--raw", "--nodisplay", "--oneshot", "-Sdisable", "-Sqrcode.enable", "--", device])
         .stdin(Stdio::null())
         .stderr(Stdio::null());
     unsafe {
@@ -100,8 +109,22 @@ pub fn scan_qr_with_zbarcam(device: &str) -> Result<String, String> {
     }
     match out {
         Ok(mut o) if o.status.success() => {
-            let text = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            let mut text = match String::from_utf8(std::mem::take(&mut o.stdout)) {
+                Ok(s) => Zeroizing::new(s),
+                Err(e) => {
+                    let mut bytes = e.into_bytes();
+                    let s = Zeroizing::new(String::from_utf8_lossy(&bytes).into_owned());
+                    bytes.zeroize();
+                    s
+                }
+            };
             o.stdout.zeroize();
+            let end = text.trim_end().len();
+            text.truncate(end);
+            let leading = text.len() - text.trim_start().len();
+            if leading > 0 {
+                text.drain(..leading);
+            }
             Ok(text)
         }
         Ok(mut o) => {
@@ -113,6 +136,21 @@ pub fn scan_qr_with_zbarcam(device: &str) -> Result<String, String> {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn scan_qr_with_zbarcam(_device: &str) -> Result<String, String> {
+pub fn scan_qr_with_zbarcam(device: &str) -> Result<zeroize::Zeroizing<String>, String> {
+    validate_camera_device(device)?;
     Err("camera scanning is only supported on Linux".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn camera_device_rejects_option_injection_and_nul() {
+        assert!(validate_camera_device("/dev/video0").is_ok());
+        assert!(validate_camera_device("").is_err());
+        assert!(validate_camera_device("--xml").is_err());
+        assert!(validate_camera_device("-Sdisable").is_err());
+        assert!(validate_camera_device("/dev/video0\0bad").is_err());
+    }
 }

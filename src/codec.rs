@@ -435,11 +435,11 @@ impl TranscriptReader {
             Some(n) => n,
             None => {
                 let mut r = Reader::new(&data);
-                let n = r.uleb().map_err(|_| CodecError("bad length prefix on line 1".into()))? as usize;
+                let n = r.uleb().map_err(|_| CodecError("bad length prefix on line 1".into()))?;
                 if n == 0 || n > 4096 {
                     return err("length prefix on line 1 is out of range");
                 }
-                n
+                usize::try_from(n).map_err(|_| CodecError("length prefix on line 1 is out of range".into()))?
             }
         };
         let mut prefix = Vec::new();
@@ -451,7 +451,8 @@ impl TranscriptReader {
         }
         if is_last {
             let mut r = Reader::new(&data);
-            let n = r.uleb()? as usize;
+            let n = r.uleb()?;
+            let n = usize::try_from(n).map_err(|_| CodecError("length prefix out of range".into()))?;
             let frame = r.bytes(n).map_err(|_| CodecError("last line is too short".into()))?.to_vec();
             r.finish().map_err(|_| CodecError("last line has extra words".into()))?;
             self.data = data;
